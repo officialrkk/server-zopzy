@@ -32,12 +32,17 @@ export default defineConfig(() => {
             for (const rootFile of ['zopzy.config.json', 'CNAME']) {
               const srcRootFile = path.resolve(import.meta.dirname, rootFile);
               if (fs.existsSync(srcRootFile)) {
-                fs.copyFileSync(
-                  srcRootFile,
-                  path.resolve(distDir, rootFile)
-                );
+                fs.copyFileSync(srcRootFile, path.resolve(distDir, rootFile));
               }
             }
+            const indexHtml = path.resolve(distDir, 'index.html');
+            if (fs.existsSync(indexHtml)) {
+              fs.copyFileSync(indexHtml, path.resolve(distDir, '404.html'));
+            }
+
+            // Sync to docs/ folder so GitHub Pages works with both GitHub Actions and branch (/docs) deployment
+            const docsDir = path.resolve(import.meta.dirname, 'docs');
+            fs.cpSync(distDir, docsDir, { recursive: true, force: true });
           }
         },
       },
