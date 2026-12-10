@@ -17,7 +17,7 @@ export default defineConfig(() => {
         closeBundle(error?: Error): void {
           if (error) return;
 
-          const distDir = path.resolve(import.meta.dirname, 'root');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
           const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
 
