@@ -152,24 +152,43 @@ async function startServer(): Promise<void> {
       res.json({ ok: true, configured: false, data: null });
       return;
     }
+    const sep = backendWebAppUrl.includes('?') ? '&' : '?';
+
+    // 1. Try action=getAll
     try {
-      const sep = backendWebAppUrl.includes('?') ? '&' : '?';
       const upstream = await fetch(`${backendWebAppUrl}${sep}action=getAll`, { method: 'GET' });
-      if (!upstream.ok) {
-        res.status(502).json({ ok: false, configured: true, error: `Upstream HTTP ${upstream.status}` });
+      if (upstream.ok) {
+        const parsed = await readJsonSafe<{ ok?: boolean; data?: unknown; error?: string }>(upstream);
+        if (parsed.ok && parsed.data?.ok && parsed.data?.data) {
+          res.json({ ok: true, configured: true, data: parsed.data.data });
+          return;
+        }
+      }
+    } catch {
+      // Fallback to separate endpoints
+    }
+
+    // 2. Fallback to getCatalog and getOrders (Google Apps Script native actions)
+    try {
+      const [catRes, ordRes] = await Promise.all([
+        fetch(`${backendWebAppUrl}${sep}action=getCatalog`, { method: 'GET' }),
+        fetch(`${backendWebAppUrl}${sep}action=getOrders`, { method: 'GET' }),
+      ]);
+      const catParsed = catRes.ok ? await readJsonSafe<{ ok?: boolean; catalog?: unknown[] }>(catRes) : null;
+      const ordParsed = ordRes.ok ? await readJsonSafe<{ ok?: boolean; orders?: unknown[] }>(ordRes) : null;
+
+      const catalog = (catParsed && catParsed.ok && Array.isArray(catParsed.data?.catalog)) ? catParsed.data.catalog : [];
+      const orders = (ordParsed && ordParsed.ok && Array.isArray(ordParsed.data?.orders)) ? ordParsed.data.orders : [];
+
+      if (catalog.length > 0 || orders.length > 0) {
+        res.json({
+          ok: true,
+          configured: true,
+          data: { catalog, orders },
+        });
         return;
       }
-      const parsed = await readJsonSafe<{ ok?: boolean; data?: unknown; error?: string }>(upstream);
-      if (!parsed.ok) {
-        res.status(502).json({ ok: false, configured: true, error: parsed.error });
-        return;
-      }
-      const json = parsed.data;
-      if (!json?.ok || !json?.data) {
-        res.status(502).json({ ok: false, configured: true, error: json?.error || 'Invalid upstream payload' });
-        return;
-      }
-      res.json({ ok: true, configured: true, data: json.data });
+      res.status(502).json({ ok: false, configured: true, error: 'Could not fetch catalog or orders from upstream' });
     } catch (err) {
       res.status(502).json({ ok: false, configured: true, error: String((err as Error)?.message || err) });
     }
@@ -186,11 +205,17 @@ async function startServer(): Promise<void> {
       res.json({ ok: true, localOnly: true });
       return;
     }
+    const bodyData = {
+      action,
+      payload,
+      item: payload,
+      ...(typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {}),
+    };
     try {
       const upstream = await fetch(backendWebAppUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action, payload }),
+        body: JSON.stringify(bodyData),
       });
       if (!upstream.ok) {
         res.status(502).json({ ok: false, error: `Upstream HTTP ${upstream.status}` });

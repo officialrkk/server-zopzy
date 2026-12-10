@@ -99,7 +99,7 @@ export interface OrderItem {
   price: number;
 }
 
-export type ActiveOrderStatus = 'pending' | 'accepted' | 'out_for_delivery';
+export type ActiveOrderStatus = 'pending' | 'order_placed' | 'accepted' | 'out_for_delivery';
 
 export interface ActiveOrder {
   id: string;
@@ -110,9 +110,15 @@ export interface ActiveOrder {
   deliveryAddress: string;
   area: string;
   paymentMode: string;
+  itemTotal?: number;
+  deliveryFee?: number;
+  handlingFee?: number;
+  discount?: number;
+  grandTotal?: number;
   createdAt: string;
   status: ActiveOrderStatus;
   deliveryPartner: string | null;
+  deliveryPartnerPhone?: string | null;
   items: OrderItem[];
 }
 
@@ -241,12 +247,18 @@ export interface BillDetails {
   deliveryAddress: string;
   area: string;
   paymentMode: string;
+  itemTotal?: number;
+  deliveryFee?: number;
+  handlingFee?: number;
+  discount?: number;
+  grandTotal?: number;
   timestampLabel: string;
   timestampValue: string;
   status: string;
   statusLabel: string;
   statusTone: 'success' | 'warn' | 'danger' | 'info';
   deliveryPartner: string;
+  deliveryPartnerPhone?: string;
   items: OrderItem[];
   gross: number;
   commission: number;
@@ -255,6 +267,7 @@ export interface BillDetails {
 
 export type ModalState =
   | { type: 'order-bill'; orderId: string }
+  | { type: 'assign-partner'; orderId: string }
   | { type: 'reject-order'; orderId: string }
   | { type: 'reject-seller'; sellerId: string }
   | { type: 'create-order'; sellerId?: string }

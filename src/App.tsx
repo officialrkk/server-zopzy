@@ -49,6 +49,7 @@ import {
   type ApprovalStatus,
   type BillDetails,
   type CatalogItem,
+  type ClosedOrder,
   type DeletedCatalogItem,
   type ModalState,
   type OrderItem,
@@ -379,6 +380,7 @@ export default function App() {
     const active = state.orders.find((o) => o.id === orderId);
     if (active) {
       const { gross, commission, net } = orderTotals(active.items);
+      const isPlaced = active.status === 'order_placed' || String(active.status).toLowerCase() === 'order placed';
       return {
         source: 'active',
         id: active.id,
@@ -388,20 +390,27 @@ export default function App() {
         customerPhone: active.customerPhone || '—',
         deliveryAddress: active.deliveryAddress || active.area,
         area: active.area,
-        paymentMode: active.paymentMode || 'UPI Paid',
-        timestampLabel: 'Order Placed',
+        paymentMode: active.paymentMode || 'COD',
+        itemTotal: active.itemTotal,
+        deliveryFee: active.deliveryFee,
+        handlingFee: active.handlingFee,
+        discount: active.discount,
+        grandTotal: active.grandTotal,
+        timestampLabel: 'Created At',
         timestampValue: active.createdAt,
         status: active.status,
-        statusLabel:
-          active.status === 'pending'
-            ? 'Awaiting Acceptance'
+        statusLabel: isPlaced
+          ? 'Order Placed (Partner Assigned)'
+          : active.status === 'pending'
+            ? 'Awaiting Partner Assignment'
             : active.status === 'accepted'
               ? 'Ready · Zopzy Delivery Pool'
               : 'Out for Delivery',
-        statusTone: active.status === 'pending' ? 'warn' : active.status === 'accepted' ? 'info' : 'success',
-        deliveryPartner: active.deliveryPartner || 'Assigned upon store acceptance',
+        statusTone: isPlaced ? 'info' : active.status === 'pending' ? 'warn' : active.status === 'accepted' ? 'info' : 'success',
+        deliveryPartner: active.deliveryPartner || 'Unassigned',
+        deliveryPartnerPhone: active.deliveryPartnerPhone || undefined,
         items: active.items,
-        gross,
+        gross: active.itemTotal || gross,
         commission,
         net,
       };
@@ -607,37 +616,68 @@ export default function App() {
     showToast(nextOpen ? 'Store is now Open for Zopzy orders' : 'Store paused temporarily');
   };
 
-  const handleAcceptOrder = async (orderId: string) => {
+  const handleAssignDeliveryPartner = async (
+    orderId: string,
+    partnerName = 'Rohan',
+    partnerPhone = '8601107781'
+  ) => {
     const order = state.orders.find((o) => o.id === orderId);
     if (!order) return;
-    const partner = DELIVERY_PARTNERS[Math.floor(Math.random() * DELIVERY_PARTNERS.length)];
+    const finalPartner = partnerName.trim() || 'Rohan';
+    const finalPhone = partnerPhone.trim() || '8601107781';
     updatePortal((prev) => ({
       ...prev,
       orders: prev.orders.map((o) =>
-        o.id === orderId ? { ...o, status: 'accepted', deliveryPartner: partner } : o
+        o.id === orderId
+          ? {
+              ...o,
+              status: 'order_placed',
+              deliveryPartner: finalPartner,
+              deliveryPartnerPhone: finalPhone,
+            }
+          : o
       ),
     }));
-    if (modalState?.type === 'order-bill') {
+    if (modalState?.type === 'assign-partner' || modalState?.type === 'order-bill') {
       setModalState(null);
     }
-    await persistAction('updateOrder', { id: orderId, status: 'accepted', deliveryPartner: partner });
-    showToast(`Order ${orderId} accepted & assigned to ${partner}`);
+    await persistAction('updateOrderStatus', {
+      orderId,
+      id: orderId,
+      status: 'Order Placed',
+      deliveryPartner: finalPartner,
+      deliveryPartnerPhone: finalPhone,
+    });
+    showToast(`Order ${orderId} assigned to ${finalPartner} (${finalPhone}) · Status: Order Placed`);
+  };
+
+  const handleAcceptOrder = async (orderId: string) => {
+    await handleAssignDeliveryPartner(orderId, 'Rohan', '8601107781');
   };
 
   const handleDispatchOrder = async (orderId: string) => {
+    const order = state.orders.find((o) => o.id === orderId);
+    if (!order) return;
     updatePortal((prev) => ({
       ...prev,
       orders: prev.orders.map((o) => (o.id === orderId ? { ...o, status: 'out_for_delivery' } : o)),
     }));
-    await persistAction('updateOrder', { id: orderId, status: 'out_for_delivery' });
-    showToast(`Order ${orderId} handed over to Zopzy delivery team`);
+    await persistAction('updateOrderStatus', {
+      orderId,
+      id: orderId,
+      status: 'Out for Delivery',
+      deliveryPartner: order.deliveryPartner || 'Rohan',
+      deliveryPartnerPhone: order.deliveryPartnerPhone || '8601107781',
+    });
+    showToast(`Order ${orderId} handed over to delivery partner ${order.deliveryPartner || 'Rohan'}`);
   };
 
   const handleCompleteDelivery = async (orderId: string) => {
     const order = state.orders.find((o) => o.id === orderId);
     if (!order) return;
     const { gross, commission, net } = orderTotals(order.items);
-    const closedRecord = {
+    const finalGross = order.grandTotal || gross;
+    const closedRecord: ClosedOrder = {
       id: order.id,
       invoiceNo: order.invoiceNo || `INV-${order.id}`,
       sellerId: order.sellerId,
@@ -645,11 +685,11 @@ export default function App() {
       customerPhone: order.customerPhone || '',
       deliveryAddress: order.deliveryAddress || order.area,
       area: order.area,
-      paymentMode: order.paymentMode || 'UPI Paid',
+      paymentMode: order.paymentMode || 'COD',
       deliveredAt: nowLabel(),
-      deliveryPartner: order.deliveryPartner || DELIVERY_PARTNERS[0],
-      status: 'completed',
-      grossTotal: gross,
+      deliveryPartner: order.deliveryPartner || 'Rohan, 8601107781',
+      status: 'DELIVERED',
+      grossTotal: finalGross,
       commissionRate: COMMISSION_RATE,
       commissionAmount: commission,
       netEarnings: net,
@@ -658,14 +698,17 @@ export default function App() {
     };
     updatePortal((prev) => ({
       ...prev,
-      orders: prev.orders.filter((o) => o.id !== orderId),
+      orders: prev.orders.filter((o) => o.id !== order.id),
       closedOrders: [closedRecord, ...prev.closedOrders],
     }));
-    await persistAction('closeOrder', {
+    await persistAction('updateOrderStatus', {
+      orderId: order.id,
       id: order.id,
-      closedRecord: { ...closedRecord, itemsJson: JSON.stringify(order.items) },
+      status: 'DELIVERED',
+      deliveryPartner: order.deliveryPartner || 'Rohan',
+      deliveryPartnerPhone: order.deliveryPartnerPhone || '8601107781',
     });
-    showToast(`Order ${order.id} completed! ${formatINR(net)} credited to payout balance.`);
+    showToast(`Order ${order.id} marked as Delivered`);
   };
 
   const handleConfirmRejectOrder = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -1235,19 +1278,25 @@ export default function App() {
   // ==========================================================================
 
   const inputClass =
-    'w-full min-h-[42px] px-3 py-2 bg-white border border-slate-300 rounded-md text-slate-900 text-sm hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-green-700 focus:border-green-700';
+    'w-full min-h-[42px] px-3.5 py-2.5 bg-white border border-slate-300 rounded-lg text-slate-900 text-sm shadow-xs hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700 transition-all';
+  const selectClass =
+    'w-full min-h-[42px] pl-3.5 pr-10 py-2.5 bg-white border border-slate-300 hover:border-slate-400 rounded-lg text-slate-900 text-sm font-medium shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700 transition-all appearance-none cursor-pointer bg-[url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2020%2020%22%20fill%3D%22%23475569%22%3E%3Cpath%20fill-rule%3D%22evenodd%22%20d%3D%22M5.23%207.21a.75.75%200%20011.06.02L10%2011.168l3.71-3.938a.75.75%200%20111.08%201.04l-4.25%204.5a.75.75%200%2001-1.08%200l-4.25-4.5a.75.75%200%2001.02-1.06z%22%20clip-rule%3D%22evenodd%22%2F%3E%3C%2Fsvg%3E")] bg-[length:1.2rem_1.2rem] bg-[right_0.75rem_center] bg-no-repeat';
+  const selectFilterClass =
+    'min-h-[40px] pl-3.5 pr-9 py-2 bg-white border border-slate-300 hover:border-slate-400 rounded-lg text-sm font-medium text-slate-800 shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700 transition-all appearance-none cursor-pointer bg-[url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2020%2020%22%20fill%3D%22%23475569%22%3E%3Cpath%20fill-rule%3D%22evenodd%22%20d%3D%22M5.23%207.21a.75.75%200%20011.06.02L10%2011.168l3.71-3.938a.75.75%200%20111.08%201.04l-4.25%204.5a.75.75%200%2001-1.08%200l-4.25-4.5a.75.75%200%2001.02-1.06z%22%20clip-rule%3D%22evenodd%22%2F%3E%3C%2Fsvg%3E")] bg-[length:1.1rem_1.1rem] bg-[right_0.65rem_center] bg-no-repeat';
+  const datalistInputClass =
+    'w-full min-h-[42px] pl-3.5 pr-10 py-2.5 bg-white border border-slate-300 hover:border-slate-400 rounded-lg text-slate-900 text-sm font-medium shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700 transition-all cursor-pointer bg-[url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2020%2020%22%20fill%3D%22%2364748b%22%3E%3Cpath%20fill-rule%3D%22evenodd%22%20d%3D%22M5.23%207.21a.75.75%200%20011.06.02L10%2011.168l3.71-3.938a.75.75%200%20111.08%201.04l-4.25%204.5a.75.75%200%2001-1.08%200l-4.25-4.5a.75.75%200%2001.02-1.06z%22%20clip-rule%3D%22evenodd%22%2F%3E%3C%2Fsvg%3E")] bg-[length:1.15rem_1.15rem] bg-[right_0.75rem_center] bg-no-repeat';
   const btnPrimary =
-    'inline-flex items-center justify-center gap-2 min-h-[40px] px-4 py-2 rounded-md bg-green-700 hover:bg-green-800 text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed';
+    'inline-flex items-center justify-center gap-2 min-h-[40px] px-4 py-2 rounded-lg bg-green-700 hover:bg-green-800 text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-xs';
   const btnPrimarySm =
-    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-md bg-green-700 hover:bg-green-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer';
+    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3.5 py-1.5 rounded-lg bg-green-700 hover:bg-green-800 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer shadow-xs';
   const btnSecondary =
-    'inline-flex items-center justify-center gap-2 min-h-[40px] px-4 py-2 rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer';
+    'inline-flex items-center justify-center gap-2 min-h-[40px] px-4 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer shadow-xs';
   const btnSecondarySm =
-    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer';
+    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer shadow-xs';
   const btnDangerSm =
-    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-md bg-red-50 border border-red-200 hover:bg-red-100 text-red-700 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer';
+    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3.5 py-1.5 rounded-lg bg-red-50 border border-red-200 hover:bg-red-100 text-red-700 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer shadow-xs';
   const btnGhostSm =
-    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-md bg-transparent hover:bg-slate-100 text-slate-600 hover:text-slate-900 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer';
+    'inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3.5 py-1.5 rounded-lg bg-transparent hover:bg-slate-100 text-slate-600 hover:text-slate-900 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer';
 
   const renderModals = () => {
     if (!modalState) return null;
@@ -1480,7 +1529,7 @@ export default function App() {
                       Assign to Approved Grocery Shop
                     </label>
                     <select
-                      className={inputClass}
+                      className={selectClass}
                       id="co-seller"
                       name="sellerId"
                       value={activeSellerId}
@@ -1525,7 +1574,7 @@ export default function App() {
                     <label className="block text-xs font-semibold text-slate-900 mb-1.5" htmlFor="co-pay">
                       Payment Mode
                     </label>
-                    <select className={inputClass} id="co-pay" name="paymentMode">
+                    <select className={selectClass} id="co-pay" name="paymentMode">
                       <option>UPI Paid (Zopzy Checkout)</option>
                       <option>Cash on Delivery</option>
                       <option>Zopzy Wallet Paid</option>
@@ -1642,7 +1691,7 @@ export default function App() {
                     Distributor Shop
                   </label>
                   <select
-                    className={inputClass}
+                    className={selectClass}
                     id="ap-seller"
                     name="sellerId"
                     value={selectedSeller.id}
@@ -1711,7 +1760,7 @@ export default function App() {
                       Transfer Mode
                     </label>
                     <select
-                      className={inputClass}
+                      className={selectClass}
                       id="ap-mode"
                       name="mode"
                       defaultValue={`UPI · ${selectedSeller.upiId}`}
@@ -1868,7 +1917,7 @@ export default function App() {
                 Rejection Reason
               </label>
               <select
-                className={inputClass}
+                className={selectClass}
                 id="reject-seller-reason"
                 value={rejectSellerReason}
                 onChange={(e) => setRejectSellerReason(e.target.value)}
@@ -1919,7 +1968,7 @@ export default function App() {
                 Reason for Rejection
               </label>
               <select
-                className={inputClass}
+                className={selectClass}
                 id="reject-reason"
                 value={rejectReason}
                 onChange={(e) => setRejectReason(e.target.value)}
@@ -1986,7 +2035,7 @@ export default function App() {
                     Category
                   </label>
                   <input
-                    className={inputClass}
+                    className={datalistInputClass}
                     id="edit-cat"
                     name="category"
                     type="text"
@@ -2000,7 +2049,7 @@ export default function App() {
                     Product Type
                   </label>
                   <input
-                    className={inputClass}
+                    className={datalistInputClass}
                     id="edit-type"
                     name="type"
                     type="text"
@@ -2050,7 +2099,7 @@ export default function App() {
                     Availability
                   </label>
                   <select
-                    className={inputClass}
+                    className={selectClass}
                     id="edit-avail"
                     name="available"
                     defaultValue={item.available ? 'true' : 'false'}
@@ -2124,7 +2173,7 @@ export default function App() {
                 <label className="block text-xs font-semibold text-slate-900 mb-1.5" htmlFor="timing-status">
                   Accepting Customer Orders
                 </label>
-                <select className={inputClass} id="timing-status" name="isShopOpen" defaultValue={currentSeller.isShopOpen ? 'true' : 'false'}>
+                <select className={selectClass} id="timing-status" name="isShopOpen" defaultValue={currentSeller.isShopOpen ? 'true' : 'false'}>
                   <option value="true">Open — Accepting Orders on Zopzy</option>
                   <option value="false">Closed — Temporarily Paused</option>
                 </select>
@@ -3812,7 +3861,7 @@ export default function App() {
                       Grocery Category
                     </label>
                     <input
-                      className={inputClass}
+                      className={datalistInputClass}
                       id="item-cat"
                       name="category"
                       type="text"
@@ -3827,7 +3876,7 @@ export default function App() {
                       Product Type
                     </label>
                     <input
-                      className={inputClass}
+                      className={datalistInputClass}
                       id="item-type"
                       name="type"
                       type="text"
@@ -3877,7 +3926,7 @@ export default function App() {
                     <label className="block text-xs font-semibold text-slate-900 mb-1.5" htmlFor="item-avail">
                       Available
                     </label>
-                    <select className={inputClass} id="item-avail" name="available" defaultValue="true">
+                    <select className={selectClass} id="item-avail" name="available" defaultValue="true">
                       <option value="true">Available</option>
                       <option value="false">Unavailable</option>
                     </select>
@@ -3905,7 +3954,7 @@ export default function App() {
 
               <div className="flex items-center justify-between gap-3 flex-wrap mb-4">
                 <select
-                  className="min-h-[40px] px-3 py-1.5 bg-white border border-slate-300 rounded-md text-sm text-slate-900"
+                  className={selectFilterClass}
                   value={state.catalogCategory}
                   onChange={(e) => updatePortal((prev) => ({ ...prev, catalogCategory: e.target.value }))}
                 >
@@ -4300,7 +4349,7 @@ export default function App() {
                 <label className="block text-xs font-semibold text-slate-900 mb-1.5" htmlFor="tkt-cat">
                   Issue Category
                 </label>
-                <select className={inputClass} id="tkt-cat" name="category">
+                <select className={selectClass} id="tkt-cat" name="category">
                   <option>Order Dispute</option>
                   <option>Zopzy Delivery Partner Issue</option>
                   <option>Payout / Commission Query</option>
@@ -4312,7 +4361,7 @@ export default function App() {
                   <label className="block text-xs font-semibold text-slate-900 mb-1.5" htmlFor="tkt-order">
                     Related Order ID
                   </label>
-                  <select className={`${inputClass} font-mono`} id="tkt-order" name="orderId">
+                  <select className={`${selectClass} font-mono`} id="tkt-order" name="orderId">
                     <option value="None">None</option>
                     {allOrderIds.map((id) => (
                       <option key={id} value={id}>
@@ -4325,7 +4374,7 @@ export default function App() {
                   <label className="block text-xs font-semibold text-slate-900 mb-1.5" htmlFor="tkt-priority">
                     Priority
                   </label>
-                  <select className={inputClass} id="tkt-priority" name="priority">
+                  <select className={selectClass} id="tkt-priority" name="priority">
                     <option>Normal</option>
                     <option>High</option>
                     <option>Urgent</option>

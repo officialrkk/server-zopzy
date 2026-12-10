@@ -420,19 +420,32 @@ export function normalizeRemoteCollections(data: RemotePayload): Pick<
     }
 
     const status: ActiveOrderStatus =
-      rawStatus === 'accepted' || rawStatus === 'out_for_delivery' ? rawStatus : 'pending';
+      rawStatus === 'order_placed' || rawStatus === 'orderplaced'
+        ? 'order_placed'
+        : rawStatus === 'accepted'
+          ? 'accepted'
+          : rawStatus === 'out_for_delivery'
+            ? 'out_for_delivery'
+            : 'pending';
+
     orders.push({
       id: String(o.id || ''),
-      invoiceNo: String(o.invoiceNo || ''),
+      invoiceNo: String(o.invoiceNo || (o.id ? `INV-${o.id}` : '')),
       sellerId: String(o.sellerId || ''),
       customerName: String(o.customerName || ''),
       customerPhone: String(o.customerPhone || ''),
       deliveryAddress: String(o.deliveryAddress || ''),
       area: String(o.area || ''),
-      paymentMode: String(o.paymentMode || ''),
+      paymentMode: String(o.paymentMode || 'COD'),
+      itemTotal: parseNum(o.itemTotal, 0),
+      deliveryFee: parseNum(o.deliveryFee, 0),
+      handlingFee: parseNum(o.handlingFee, 0),
+      discount: parseNum(o.discount, 0),
+      grandTotal: parseNum(o.grandTotal, 0),
       createdAt: String(o.createdAt || ''),
       status,
       deliveryPartner: o.deliveryPartner ? String(o.deliveryPartner) : null,
+      deliveryPartnerPhone: o.deliveryPartnerPhone ? String(o.deliveryPartnerPhone) : null,
       items: parseItemsJson(o.itemsJson ?? o.items),
     });
   }
@@ -502,6 +515,18 @@ function maskUrlClient(url: string): string {
 let hasExpressBackend = false;
 let backendChecked = false;
 let staticWebAppUrl = '';
+const DEFAULT_STATIC_WEBAPP_URL =
+  'https://script.google.com/macros/s/AKfycbwGrMB0vjsOUhHoxbukwIDgU8P0GG2qP7pbale0ULt_W8S9otB_VmZuar6q9i3QpbwVJQ/exec';
+
+function isStaticHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host === 'jetleague.site' ||
+    host.endsWith('.jetleague.site') ||
+    host.endsWith('.github.io')
+  );
+}
 
 async function resolveStaticWebAppUrl(): Promise<string> {
   try {
@@ -526,7 +551,7 @@ async function resolveStaticWebAppUrl(): Promise<string> {
   } catch {
     // ignore missing config
   }
-  return '';
+  return DEFAULT_STATIC_WEBAPP_URL;
 }
 
 export async function detectBackendConfig(): Promise<{ configured: boolean; maskedUrl: string }> {
@@ -535,6 +560,18 @@ export async function detectBackendConfig(): Promise<{ configured: boolean; mask
     hasExpressBackend = false;
     staticWebAppUrl = '';
     return { configured: false, maskedUrl: '' };
+  }
+
+  // On static hosts like jetleague.site (GitHub Pages), there is no Express server.
+  // Directly connect to the Web App URL and skip /api/config to avoid 404 in console.
+  if (isStaticHost()) {
+    backendChecked = true;
+    hasExpressBackend = false;
+    staticWebAppUrl = await resolveStaticWebAppUrl();
+    return {
+      configured: Boolean(staticWebAppUrl),
+      maskedUrl: maskUrlClient(staticWebAppUrl),
+    };
   }
 
   try {
@@ -592,21 +629,81 @@ export async function fetchAllFromBackend(): Promise<{
     }
 
     const sep = staticWebAppUrl.includes('?') ? '&' : '?';
-    const res = await fetch(`${staticWebAppUrl}${sep}action=getAll&_ts=${Date.now()}`, {
-      method: 'GET',
-      redirect: 'follow',
-      cache: 'no-store',
-    });
-    if (!res.ok) {
-      return { ok: false, configured: true, data: null, error: `HTTP ${res.status}` };
+    try {
+      const res = await fetch(`${staticWebAppUrl}${sep}action=getAll&_ts=${Date.now()}`, {
+        method: 'GET',
+        redirect: 'follow',
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const json = JSON.parse(await res.text()) as { ok?: boolean; data?: RemotePayload; error?: string };
+        if (json.ok && json.data) {
+          return {
+            ok: true,
+            configured: true,
+            data: json.data,
+          };
+        }
+      }
+    } catch {
+      // Fallback to separate getCatalog and getOrders endpoints
     }
-    const json = JSON.parse(await res.text()) as { ok?: boolean; data?: RemotePayload; error?: string };
-    return {
-      ok: Boolean(json.ok && json.data),
-      configured: true,
-      data: json.data ?? null,
-      error: json.error,
-    };
+
+    // Fallback: Fetch getCatalog and getOrders directly (native Google Apps Script endpoints)
+    try {
+      const [catRes, ordRes] = await Promise.all([
+        fetch(`${staticWebAppUrl}${sep}action=getCatalog&_ts=${Date.now()}`, {
+          method: 'GET',
+          redirect: 'follow',
+          cache: 'no-store',
+        }),
+        fetch(`${staticWebAppUrl}${sep}action=getOrders&_ts=${Date.now()}`, {
+          method: 'GET',
+          redirect: 'follow',
+          cache: 'no-store',
+        }),
+      ]);
+
+      let catalogRows: Record<string, unknown>[] = [];
+      let ordersRows: Record<string, unknown>[] = [];
+
+      if (catRes.ok) {
+        try {
+          const catJson = JSON.parse(await catRes.text()) as { ok?: boolean; catalog?: Record<string, unknown>[] };
+          if (catJson && Array.isArray(catJson.catalog)) {
+            catalogRows = catJson.catalog;
+          }
+        } catch {
+          // ignore parse error
+        }
+      }
+
+      if (ordRes.ok) {
+        try {
+          const ordJson = JSON.parse(await ordRes.text()) as { ok?: boolean; orders?: Record<string, unknown>[] };
+          if (ordJson && Array.isArray(ordJson.orders)) {
+            ordersRows = ordJson.orders;
+          }
+        } catch {
+          // ignore parse error
+        }
+      }
+
+      if (catalogRows.length > 0 || ordersRows.length > 0) {
+        return {
+          ok: true,
+          configured: true,
+          data: {
+            catalog: catalogRows,
+            orders: ordersRows,
+          } as RemotePayload,
+        };
+      }
+    } catch {
+      // ignore fallback network error
+    }
+
+    return { ok: false, configured: true, data: null, error: 'Could not load collections from Web App' };
   } catch (err) {
     return { ok: false, configured: true, data: null, error: String((err as Error)?.message || err) };
   }
@@ -624,12 +721,19 @@ export async function postActionToBackend(
     return { ok: true, localOnly: true };
   }
 
+  const bodyData = {
+    action,
+    payload,
+    item: payload,
+    ...(typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {}),
+  };
+
   try {
     if (hasExpressBackend) {
       const res = await fetch('./api/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, payload }),
+        body: JSON.stringify(bodyData),
       });
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
@@ -642,12 +746,19 @@ export async function postActionToBackend(
       method: 'POST',
       redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action, payload }),
+      body: JSON.stringify(bodyData),
     });
     if (!res.ok) {
       return { ok: false, error: `HTTP ${res.status}` };
     }
-    return JSON.parse(await res.text()) as { ok: boolean; error?: string };
+    const result = JSON.parse(await res.text()) as { ok: boolean; error?: string };
+    if (!result.ok && result.error && result.error.includes('Unknown POST action')) {
+      return {
+        ok: false,
+        error: `${result.error}. Please copy updated Code.gs to your Google Apps Script.`,
+      };
+    }
+    return result;
   } catch (err) {
     return { ok: false, error: String((err as Error)?.message || err) };
   }
